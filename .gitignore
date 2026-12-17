@@ -1,0 +1,39 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Testing & linting caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging & build artifacts
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Environment & credentials (never commit secrets)
+.env
+.env.local
+service-account*.json
+*credentials*.json
+
+# Simulation outputs
+outputs/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

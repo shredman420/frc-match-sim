@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frc-match-sim"
+version = "0.1.0"
+description = "Modular Python 3v3 FRC match simulation, parameter sweep, and Monte Carlo rollout engine."
+readme = "README.md"
+requires-python = ">=3.10"
+# Core simulation engine uses only the Python 3.10+ standard library.
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+charts = [
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+]
+sheets = [
+    "gspread>=6.0",
+    "google-auth>=2.28",
+]
+all = [
+    "pytest>=8.0",
+    "numpy>=1.26",
+    "matplotlib>=3.8",
+    "gspread>=6.0",
+    "google-auth>=2.28",
+]
+
+[tool.setuptools.packages.find]
+include = ["engine*", "experiments*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

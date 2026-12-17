@@ -1,0 +1,13 @@
+# Core simulation, Monte Carlo rollouts, and CSV exports require ONLY the Python 3.10+ standard library.
+# Uncomment or install the optional packages below as needed.
+
+# Testing
+pytest>=8.0
+
+# Optional numerical & charting support (for outputs/kickoff_summary.png)
+numpy>=1.26
+matplotlib>=3.8
+
+# Optional Google Sheets logging support (for run_YYYYMMDD_HHMMSS & Lever_Tracker tabs)
+gspread>=6.0
+google-auth>=2.28
