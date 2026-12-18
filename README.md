@@ -1,6 +1,6 @@
 # FRC 3v3 Match Simulation & Kickoff Lever Engine
 
-A clean, modular **Python 3.10+** 3v3 FIRST Robotics Competition (FRC) match simulator, parameter sweep engine, Monte Carlo rollout evaluator, and Google Sheets lever tracker built for **early-season post-kickoff game analysis**.
+A clean, modular **Python 3.10+** 3v3 FIRST Robotics Competition (FRC) match simulator, parameter sweep engine, Monte Carlo rollout evaluator, and **Sheet-driven Google Sheets trigger loop** built for early-season post-kickoff game analysis.
 
 The core simulation, Monte Carlo rollouts, and CSV exports run using **only the Python standard library**. Optional packages unlock unit testing (`pytest`), local summary PNG charts (`matplotlib`/`numpy`), and automatic Google Sheets reporting (`gspread`/`google-auth`).
 
@@ -10,17 +10,24 @@ The core simulation, Monte Carlo rollouts, and CSV exports run using **only the 
 
 ```text
 frc-match-sim/
+├── .github/workflows/
+│   └── run_sim.yml             # One-click GitHub Actions cloud runner (workflow_dispatch)
 ├── engine/
-│   ├── rules.py           # Kickoff-swappable GameRules dataclass (edit here after Kickoff!)
-│   ├── models.py          # RobotProfile, RobotRuntime, MatchState, MatchPhase, MacroAction
-│   ├── simulator.py       # Deterministic-with-seed step_match / simulate_match loop
-│   ├── rollouts.py        # evaluate_macro_rollouts, sweep_parameter, delta helpers
-│   └── sheets_logger.py   # Timestamped run_YYYYMMDD_HHMMSS tabs + Lever_Tracker upsert
+│   ├── rules.py                # Kickoff-swappable GameRules dataclass
+│   ├── models.py               # RobotProfile, RobotRuntime, MatchState, MatchPhase, MacroAction
+│   ├── simulator.py            # Deterministic-with-seed step_match / simulate_match loop
+│   ├── rollouts.py             # Monte Carlo rollouts, sweeps, Quals RP vs. Elims Win scoring
+│   ├── sheets_config.py        # Sim_Config schema & parser (Sheet-driven rule knobs + rosters)
+│   └── sheets_logger.py        # run_YYYYMMDD_HHMMSS tabs, Lever_Tracker upsert, Sim_Config sync
 ├── experiments/
-│   └── kickoff_analysis.py # CLI runner: cycle-time sweep, macro rollouts, CSV, PNG, Sheets
+│   ├── kickoff_analysis.py     # Main CLI runner (local or --from-sheet)
+│   └── sheet_runner.py         # One-shot (--once) or polling watcher (--watch) for Sim_Config
+├── scripts/
+│   └── apps_script_trigger.gs  # Google Sheets "FRC Sim" menu (Cloud & Local triggers)
 ├── tests/
-│   └── test_simulator.py  # pytest verification suite
-├── .env.example           # Google Sheets environment variable template
+│   └── test_simulator.py       # pytest verification suite
+├── run_sim.ps1                 # One-command Windows PowerShell launcher (.venv)
+├── .env.example                # Google Sheets environment variable template
 ├── .gitignore
 ├── pyproject.toml
 └── requirements.txt
@@ -46,151 +53,89 @@ source .venv/bin/activate
 
 ### 2. Install optional dependencies
 
-The core simulation works with zero third-party installs. To install everything (tests, charts, and Google Sheets):
-
 ```bash
 pip install -e ".[all]"
 ```
 
-Or install selectively via `pyproject.toml` extras or `requirements.txt`:
-
+Or install selectively:
 ```bash
 pip install -e ".[dev]"          # pytest only
 pip install -e ".[dev,charts]"   # pytest + matplotlib + numpy
 pip install -e ".[dev,sheets]"   # pytest + gspread + google-auth
-# or:
-pip install -r requirements.txt
 ```
 
 ---
 
-## Running Tests & Analysis
+## Quick One-Command Usage
 
-### Run the test suite
+### Local Runs (Windows PowerShell)
+```powershell
+.\run_sim.ps1                   # Run local kickoff baseline (balanced mode)
+.\run_sim.ps1 -Mode quals_rp    # Rank levers for Qualification Ranking Points (2 RP/win + Bonus RPs)
+.\run_sim.ps1 -Mode elims_win   # Rank levers for Playoff/Elimination Match Wins
+.\run_sim.ps1 -FromSheet        # Pull live knobs from Sim_Config tab, run, and write back to Sheets
+.\run_sim.ps1 -Watch            # Poll Sim_Config every 15s and auto-run when run_status = REQUESTED
+```
+
+### Cross-Platform CLI Commands
 ```bash
 pytest -v
-```
-
-### Run the kickoff analysis script
-```bash
 python -m experiments.kickoff_analysis
+python -m experiments.kickoff_analysis --mode quals_rp --matches 500
+python -m experiments.kickoff_analysis --from-sheet
+python -m experiments.sheet_runner --watch --interval 15
 ```
-
-Optional CLI flags:
-```bash
-python -m experiments.kickoff_analysis --matches 500 --seed 2026 --output-dir outputs
-python -m experiments.kickoff_analysis --no-chart --skip-sheets
-```
-
-What this produces:
-- Readable terminal summary of the Hero-robot cycle-time sweep, alliance macro strategy rollouts, and top-ranked levers.
-- `outputs/kickoff_results.csv` — flat CSV backup with all metrics and delta columns (`win_rate_delta`, `score_delta`, `bonus_rate_delta`, `score_diff_delta`).
-- `outputs/kickoff_summary.png` — 2-panel chart (cycle-time line chart + macro strategy delta bar chart), saved automatically when `matplotlib` is installed.
-- Google Sheets upload to a new `run_YYYYMMDD_HHMMSS` tab and `Lever_Tracker` update when configured (gracefully skipped with a clear status message when unconfigured).
 
 ---
 
-## Swapping in Real Game Rules After Kickoff
+## Quals RP vs. Elims Win Ranking Lens
 
-All game-specific constants are isolated in `engine/rules.py` (`GameRules`) so you can adapt to Kickoff Day rules in minutes **without rewriting `engine/simulator.py`**:
+Every run calculates **both** strategic lenses in `Lever_Tracker` and the terminal table:
 
-1. **Edit `engine/rules.py`** (`GameRules` defaults or create a new season preset like `RULES_2027 = GameRules(...)`):
-   - **Match timing**: `auto_duration`, `teleop_duration`, `endgame_duration`, `dt`.
-   - **Point values**: `auto_cycle_points`, `teleop_cycle_points`, `endgame_default_points`.
-   - **Ranking Point (RP) / Bonus thresholds**: `scoring_bonus_cycles`, `endgame_bonus_points`, plus optional in-match bonus points (`scoring_bonus_match_points`, `endgame_bonus_match_points`).
-   - **Defense tuning**: `defense_slowdown_per_defender`, `max_defense_slowdown`, `defense_auto_allowed`.
-   - **Match variance**: `cycle_time_jitter`.
-
-2. **Update robot archetypes in `experiments/kickoff_analysis.py`**:
-   - Edit `build_default_alliances()` with post-kickoff estimates for `cycle_time`, `auto_cycle_time`, `score_accuracy`, `endgame_time`, `endgame_points`, `endgame_reliability`, and `defense_resistance`.
-
-3. **Add new sweeps or macro strategies**:
-   - Use `sweep_parameter(..., parameter_name="score_accuracy", values=[0.7, 0.8, 0.9, 0.98])` or `parameter_name="endgame_points"` or even `parameter_name="rules.scoring_bonus_cycles"`.
-   - Add custom `PolicyFn(state, robot) -> MacroAction` callbacks to `build_default_macro_scenarios()` (e.g., defensive switch when ahead by 20+ points, or abandoning endgame if scoring RP is 1 cycle away).
+- **`quals_rp` (Qualification Ranking Points):** Models `expected_rp_delta = 2 * dWin + dScoringBonus + dEndgameBonus`. Rewards cycle-time and endgame gains that lift both wins and bonus thresholds, while flagging strategies like `2_cyclers_1_defender` as `AVOID / REGRESSION` when they sacrifice the Scoring RP.
+- **`elims_win` (Eliminations / Playoffs):** Weights pure win probability (`dWin`) and score margin (`dScoreDiff`) while ignoring qualification bonus RPs—correctly surfacing `2_cyclers_1_defender` as `HIGH PRIORITY` when suppressing the opposing alliance wins playoff matches.
+- **`balanced` (Default):** Blended early-season view across win rate, average score, and bonus RP rate.
 
 ---
 
-## Google Sheets Setup Instructions
+## Sheet-Driven Control Panel (`Sim_Config`) & Triggering From Google Sheets
 
-To automatically publish each run to a new timestamped tab (`run_YYYYMMDD_HHMMSS`) and maintain a cumulative `Lever_Tracker` tab:
+Instead of editing Python files for every manual update or scouting tweak, edit the **`Sim_Config`** tab directly in Google Sheets:
+- **Run controls:** `optimization_mode` (`balanced` / `quals_rp` / `elims_win`), `n_matches`, `base_seed`, `sweep_parameter` (e.g., `cycle_time`, `score_accuracy`, `endgame_time`, `rules.scoring_bonus_cycles`), `sweep_values`, `sweep_baseline`, `sweep_robot_indices`.
+- **Game rule knobs:** Every field in `engine/rules.py` (`auto_duration`, `teleop_cycle_points`, `scoring_bonus_cycles`, `defense_slowdown_per_defender`, etc.).
+- **3v3 Robot Profiles:** Editable scouting table for Red and Blue robots (`red_hero`, `red_partner_1`, `red_partner_2`, `blue_1`, `blue_2`, `blue_3`).
 
-1. **Create a Google Cloud Project** in [Google Cloud Console](https://console.cloud.google.com/).
-2. **Enable APIs**: Under *APIs & Services -> Library*, enable:
-   - **Google Sheets API**
-   - **Google Drive API**
-3. **Create a Service Account**:
-   - Go to *IAM & Admin -> Service Accounts -> Create Service Account*.
-   - Open the created account -> *Keys -> Add Key -> Create new key -> JSON* and save the file locally (e.g., `secrets/service-account.json` — keep it out of Git!).
-4. **Share your target Google Sheet**:
-   - Create or open a Google Sheet.
-   - Click **Share** and grant **Editor** access to the Service Account's `client_email` (found inside the JSON key file, ending in `@...iam.gserviceaccount.com`).
-   - Copy the `SPREADSHEET_ID` from the Sheet URL:
-     `https://docs.google.com/spreadsheets/d/<SPREADSHEET_ID>/edit`
-5. **Configure `.env`**:
-   ```bash
-   cp .env.example .env
-   ```
-   Edit `.env`:
-   ```env
-   SPREADSHEET_ID=your_actual_spreadsheet_id
-   GOOGLE_SERVICE_ACCOUNT_JSON=C:/path/to/service-account-key.json
-   ```
-6. Install the Sheets extra and run:
-   ```bash
-   pip install -e ".[sheets]"
-   python -m experiments.kickoff_analysis
-   ```
+### Trigger Path A — Keyless One-Click Cloud Runs (Apps Script Web App + GitHub Actions)
+**Zero Google Cloud Project and zero Service Account JSON keys required!** Apps Script runs directly under your Google Sheet owner account and exposes a secret-protected Web App endpoint:
 
-> **Note:** Local runs and `pytest` never require credentials. If `SPREADSHEET_ID` or credentials are unset, `engine/sheets_logger.py` skips upload cleanly and prints a friendly notice.
+1. **Install & deploy the Apps Script bridge (2 minutes):**
+   - Open your Google Sheet -> **Extensions -> Apps Script**.
+   - Paste [scripts/apps_script_trigger.gs](scripts/apps_script_trigger.gs) into `Code.gs` and click **Save**.
+   - Reload the Google Sheet -> click **FRC Sim -> Configure Webhook Secret** and enter any random passphrase (e.g., `frc-sim-2026-secret-...`).
+   - Back in the Apps Script editor, click **Deploy -> New deployment -> Select type: Web app**:
+     - **Execute as:** `Me`
+     - **Who has access:** `Anyone`
+     - Click **Deploy**, authorize when prompted, and copy the **Web App URL** (`https://script.google.com/macros/s/.../exec`).
+2. **Add 2 GitHub Actions Secrets** in `Settings -> Secrets and variables -> Actions` on `shredman420/frc-match-sim`:
+   - `SHEETS_WEBAPP_URL` -> Your deployed Apps Script Web App URL.
+   - `SHEETS_WEBHOOK_SECRET` -> The exact passphrase you entered in Step 1.
+3. **Connect the in-Sheet Run button:**
+   - Click **FRC Sim -> Configure GitHub Token** in your Sheet and paste a fine-grained GitHub PAT with **Actions: Read & Write** scoped only to `shredman420/frc-match-sim`.
+4. **Run anytime:** Edit any rule knob or robot profile in `Sim_Config` and click **FRC Sim -> Run Simulation (GitHub Actions Cloud)**. Within ~30 seconds, a new `run_YYYYMMDD_HHMMSS` tab appears, `Lever_Tracker` updates, and `Sim_Config` flips to `COMPLETED`.
+
+### Trigger Path B — Local `.venv` Runner / Watcher (Also Keyless!)
+1. Put `SHEETS_WEBAPP_URL` and `SHEETS_WEBHOOK_SECRET` in `.env` (no GCP key needed!).
+2. Run once or start the live watcher:
+   ```powershell
+   .\run_sim.cmd --from-sheet    # Pull Sim_Config -> simulate -> write back
+   .\run_sim.cmd --watch         # Poll Sim_Config and auto-run when status = REQUESTED
+   ```
+3. In Google Sheets, click **FRC Sim -> Request Local Run (.venv Watcher)** (or type `REQUESTED` into `Sim_Config` -> `run_status`). Your laptop automatically runs the sim and writes results back to the Sheet.
 
 ---
 
 ## Building Charts & Ranking Levers in Google Sheets
 
-After running `python -m experiments.kickoff_analysis`, your spreadsheet will have two key views:
-
-### 1. Line Chart (Cycle-Time Sweep) on `run_YYYYMMDD_HHMMSS`
-1. Open the newest `run_YYYYMMDD_HHMMSS` tab.
-2. Select the `parameter_sweep` rows for columns **`parameter_value`** (X-axis), **`red_win_rate`**, and **`avg_red_score`** (hold `Ctrl`/`Cmd` to select non-adjacent columns).
-3. Click **Insert -> Chart** and set **Chart type** to **Line chart** (or **Combo chart**).
-4. Under **Customize -> Series**, assign `avg_red_score` to the **Right axis** and `red_win_rate` to the **Left axis** (format `red_win_rate` as `%`).
-5. Optional: Check **Reverse axis order** on the horizontal axis so faster cycle times read left-to-right.
-
-### 2. Bar Chart (Macro Strategy Deltas) on `run_YYYYMMDD_HHMMSS`
-1. Select the `macro_rollout` rows for **`label`** and **`win_rate_delta`** (and optionally **`score_delta`**).
-2. Click **Insert -> Chart** and choose **Column chart** or **Bar chart**.
-3. Enable **Data labels** under **Customize -> Series** so drivers and strategy leads can immediately compare percentage-point win-rate swings vs. the baseline.
-
-### 3. Ranking High-Impact Levers in `Lever_Tracker`
-1. Open the **`Lever_Tracker`** tab. Every run upserts tested levers with `baseline_value`, `test_value`, `win_rate_delta`, `score_delta`, `bonus_rate_delta`, `impact_score`, and `season_focus_verdict`.
-2. Turn on **Data -> Create a filter** on Row 1.
-3. Sort column **`impact_score`** (`Z -> A`, descending) to surface the highest-ROI robot capabilities and match strategies at the top.
-4. Add **Format -> Conditional formatting** on **`season_focus_verdict`**:
-   - Text is `HIGH PRIORITY` -> Green fill
-   - Text is `MODERATE LEVER` -> Yellow fill
-   - Text is `AVOID / REGRESSION` -> Light red fill
-
----
-
-## Git & GitHub Setup Instructions
-
-Initialize a local repository and push to GitHub when you are ready:
-
-```bash
-git init
-git branch -M main
-git add .
-git commit -m "Initial commit: FRC 3v3 match sim, sweeps, rollouts, and Sheets logger"
-```
-
-### Option A: Create & push with GitHub CLI (`gh`)
-```bash
-gh repo create frc-match-sim --private --source=. --remote=origin --push
-```
-*(Replace `--private` with `--public` if you want a public repository.)*
-
-### Option B: Push to an existing empty GitHub repo
-```bash
-git remote add origin https://github.com/<your-username>/frc-match-sim.git
-git push -u origin main
-```
+1. **Cycle-Time Line Chart (`run_YYYYMMDD_HHMMSS`):** Select `parameter_sweep` rows for `parameter_value`, `red_win_rate`, and `avg_red_score` -> **Insert -> Chart -> Combo/Line chart**, put `avg_red_score` on the right axis, and check **Reverse axis order** on the X-axis so faster cycle times read left-to-right.
+2. **Macro Strategy Bar Chart (`run_YYYYMMDD_HHMMSS`):** Select `macro_rollout` rows for `label` and `win_rate_delta` -> **Insert -> Chart -> Column chart** and enable data labels.
+3. **Rank High-Impact Levers (`Lever_Tracker`):** Enable **Data -> Create a filter** on Row 1 and sort descending by `impact_score`, `quals_rp_impact`, or `elims_win_impact` depending on whether you are preparing for Qualification matches or Alliance Selection / Playoffs.

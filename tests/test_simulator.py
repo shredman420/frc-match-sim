@@ -1,4 +1,4 @@
-"""Comprehensive pytest suite for the FRC 3v3 simulation & rollout engine."""
+"""Comprehensive pytest suite for the FRC 3v3 simulation, rollout, and Sheet config engine."""
 
 from __future__ import annotations
 
@@ -10,21 +10,30 @@ import pytest
 
 from engine.models import Alliance, MacroAction, MatchPhase, RobotProfile
 from engine.rollouts import (
+    OptimizationMode,
     RolloutSummary,
     attach_deltas,
     bonus_rate_delta,
+    classify_verdict,
+    compute_impact_score,
     evaluate_macro_rollouts,
+    expected_rp_delta,
     score_delta,
     score_diff,
     sweep_parameter,
     win_rate_delta,
 )
 from engine.rules import GameRules
+from engine.sheets_config import (
+    SheetRunConfig,
+    build_default_sim_config_rows,
+    parse_sim_config_rows,
+)
 from engine.sheets_logger import (
+    LEVER_TRACKER_HEADERS,
     RUN_TABLE_HEADERS,
     build_lever_tracker_rows,
     build_run_sheet_rows,
-    classify_verdict,
     log_run_to_sheets,
 )
 from engine.simulator import (
@@ -37,8 +46,10 @@ from engine.simulator import (
 from experiments.kickoff_analysis import (
     DEFAULT_MACRO_BASELINE,
     build_default_alliances,
+    run_from_sheet_config,
     run_kickoff_analysis,
 )
+from experiments.sheet_runner import is_run_requested
 
 
 def _sample_alliances() -> tuple[list[RobotProfile], list[RobotProfile]]:
@@ -109,7 +120,6 @@ def test_seeded_determinism() -> None:
         r.points_contributed for r in run_b.red_robots
     ]
 
-    # Across a batch of seeds, stochasticity should produce at least two distinct outcomes.
     distinct_scores = {
         (simulate_match(red, blue, seed=s).red_score, simulate_match(red, blue, seed=s).blue_score)
         for s in range(10, 25)
@@ -166,7 +176,6 @@ def test_defense_slowdown_and_caps() -> None:
     assert state_defended.red_cycles_scored < state_clean.red_cycles_scored
     assert state_defended.red_score < state_clean.red_score
 
-    # Verify slowdown cap with 3 heavy defenders during teleop.
     heavy_defenders = [
         RobotProfile(
             robot_id=f"bd{i}",
@@ -181,7 +190,6 @@ def test_defense_slowdown_and_caps() -> None:
     slowdown = compute_defense_slowdown(st.blue_robots, st.red_robots[0], st)
     assert slowdown == pytest.approx(rules.max_defense_slowdown)
 
-    # Verify defense is inactive during Auto when defense_auto_allowed=False.
     st.phase = MatchPhase.AUTO
     assert compute_defense_slowdown(st.blue_robots, st.red_robots[0], st) == pytest.approx(0.0)
 
@@ -228,12 +236,10 @@ def test_bonus_triggers_and_optional_bonus_points() -> None:
     assert final_state.red_endgame_score == pytest.approx(30.0)
     assert final_state.red_endgame_bonus is True
 
-    # Blue did nothing so bonuses must remain False.
     assert final_state.blue_scoring_bonus is False
     assert final_state.blue_endgame_bonus is False
     assert final_state.blue_score == pytest.approx(0.0)
 
-    # Verify bonus match points were added once (10 + 5 = 15 above robot point sum).
     robot_points_sum = sum(r.points_contributed for r in final_state.red_robots)
     assert final_state.red_score == pytest.approx(robot_points_sum + 15.0)
 
@@ -241,7 +247,7 @@ def test_bonus_triggers_and_optional_bonus_points() -> None:
 def test_non_negative_scores_and_time_bounds() -> None:
     """Scores and timestamps must remain non-negative and within match bounds."""
     red, blue = _sample_alliances()
-    rules = GameRules(dt=0.7)  # Non-dividing dt to test clamping at end of match
+    rules = GameRules(dt=0.7)
 
     for seed in range(20):
         state = create_initial_state(red, blue, rules=rules)
@@ -257,54 +263,59 @@ def test_non_negative_scores_and_time_bounds() -> None:
         assert state.time_elapsed == pytest.approx(rules.total_duration)
 
 
-def test_delta_helpers_and_rollout_evaluation() -> None:
-    """Verify win_rate_delta, score_delta, bonus_rate_delta, score_diff, and sweeps."""
+def test_delta_helpers_and_quals_vs_elims_ranking() -> None:
+    """Verify deltas and that Quals RP vs Elims Win separates defense tradeoffs."""
     baseline = RolloutSummary(
-        label="base",
-        experiment_type="parameter_sweep",
-        parameter_name="cycle_time",
-        parameter_value=10.0,
-        n_matches=100,
+        label="3_cyclers_baseline",
+        experiment_type="macro_rollout",
+        parameter_name="macro_strategy",
+        parameter_value="cycle_score,cycle_score,cycle_score",
+        n_matches=200,
+        base_seed=1,
+        red_win_rate=0.33,
+        blue_win_rate=0.64,
+        tie_rate=0.03,
+        avg_red_score=178.5,
+        avg_blue_score=185.9,
+        avg_score_diff=score_diff(178.5, 185.9),
+        red_scoring_bonus_rate=0.70,
+        red_endgame_bonus_rate=0.90,
+        red_bonus_rate=0.70,
+    )
+    defender_strat = RolloutSummary(
+        label="2_cyclers_1_defender",
+        experiment_type="macro_rollout",
+        parameter_name="macro_strategy",
+        parameter_value="cycle_score,cycle_score,play_defense",
+        n_matches=200,
         base_seed=1,
         red_win_rate=0.50,
-        blue_win_rate=0.48,
-        tie_rate=0.02,
-        avg_red_score=100.0,
-        avg_blue_score=98.0,
-        avg_score_diff=score_diff(100.0, 98.0),
-        red_scoring_bonus_rate=0.40,
-        red_endgame_bonus_rate=0.70,
-        red_bonus_rate=0.40,
-    )
-    improved = RolloutSummary(
-        label="fast",
-        experiment_type="parameter_sweep",
-        parameter_name="cycle_time",
-        parameter_value=7.0,
-        n_matches=100,
-        base_seed=1,
-        red_win_rate=0.75,
-        blue_win_rate=0.25,
-        tie_rate=0.00,
-        avg_red_score=122.5,
-        avg_blue_score=98.0,
-        avg_score_diff=score_diff(122.5, 98.0),
-        red_scoring_bonus_rate=0.65,
-        red_endgame_bonus_rate=0.70,
-        red_bonus_rate=0.65,
+        blue_win_rate=0.46,
+        tie_rate=0.04,
+        avg_red_score=141.0,
+        avg_blue_score=140.0,
+        avg_score_diff=score_diff(141.0, 140.0),
+        red_scoring_bonus_rate=0.00,
+        red_endgame_bonus_rate=0.90,
+        red_bonus_rate=0.00,
     )
 
-    assert score_diff(122.5, 98.0) == pytest.approx(24.5)
-    assert win_rate_delta(improved, baseline) == pytest.approx(0.25)
-    assert score_delta(improved, baseline) == pytest.approx(22.5)
-    assert bonus_rate_delta(improved, baseline) == pytest.approx(0.25)
+    assert score_diff(141.0, 140.0) == pytest.approx(1.0)
+    assert win_rate_delta(defender_strat, baseline) == pytest.approx(0.17)
+    assert score_delta(defender_strat, baseline) == pytest.approx(-37.5)
+    assert bonus_rate_delta(defender_strat, baseline) == pytest.approx(-0.70)
 
-    attached = attach_deltas([baseline, improved], baseline)
-    assert attached[0].win_rate_delta == pytest.approx(0.0)
-    assert attached[1].win_rate_delta == pytest.approx(0.25)
-    assert attached[1].score_delta == pytest.approx(22.5)
-    assert attached[1].bonus_rate_delta == pytest.approx(0.25)
-    assert attached[1].score_diff_delta == pytest.approx(22.5)
+    attached = attach_deltas([baseline, defender_strat], baseline)
+    defense_with_deltas = attached[1]
+
+    # Defense raises match win rate (+17pp) & margin (+8.4) -> HIGH PRIORITY in Elims!
+    assert compute_impact_score(defense_with_deltas, OptimizationMode.ELIMS_WIN) > 0.0
+    assert classify_verdict(defense_with_deltas, OptimizationMode.ELIMS_WIN) == "HIGH PRIORITY"
+
+    # Defense drops scoring RP by 70% (net expected RP = 2*0.17 - 0.70 = -0.36) -> AVOID in Quals!
+    assert expected_rp_delta(defense_with_deltas) < -0.20
+    assert compute_impact_score(defense_with_deltas, OptimizationMode.QUALS_RP) < 0.0
+    assert classify_verdict(defense_with_deltas, OptimizationMode.QUALS_RP) == "AVOID / REGRESSION"
 
     # Integration check on sweep_parameter and evaluate_macro_rollouts.
     red, blue = _sample_alliances()
@@ -319,7 +330,6 @@ def test_delta_helpers_and_rollout_evaluation() -> None:
     )
     assert len(sweep) == 3
     assert sweep[1].win_rate_delta == pytest.approx(0.0)
-    # Faster cycle time (6.0s) should outperform slower cycle time (12.0s).
     assert sweep[2].avg_red_score > sweep[0].avg_red_score
     assert sweep[2].score_delta > 0.0
 
@@ -338,6 +348,56 @@ def test_delta_helpers_and_rollout_evaluation() -> None:
     assert macros[0].win_rate_delta == pytest.approx(0.0)
 
 
+def test_sim_config_roundtrip_and_runner(tmp_path: Path) -> None:
+    """Verify Sim_Config rows round-trip into SheetRunConfig and drive a simulation."""
+    custom_rules = GameRules(
+        auto_duration=20.0,
+        teleop_duration=110.0,
+        endgame_duration=20.0,
+        scoring_bonus_cycles=26,
+        defense_slowdown_per_defender=0.35,
+    )
+    original = SheetRunConfig(
+        optimization_mode=OptimizationMode.ELIMS_WIN,
+        n_matches=25,
+        base_seed=777,
+        sweep_parameter="score_accuracy",
+        sweep_values=(0.75, 0.85, 0.95),
+        sweep_baseline=0.85,
+        sweep_robot_indices=(0, 1),
+        run_status="REQUESTED",
+        rules=custom_rules,
+    )
+
+    rows = build_default_sim_config_rows(original)
+    parsed = parse_sim_config_rows(rows)
+
+    assert parsed.optimization_mode == OptimizationMode.ELIMS_WIN
+    assert parsed.n_matches == 25
+    assert parsed.base_seed == 777
+    assert parsed.sweep_parameter == "score_accuracy"
+    assert parsed.sweep_values == (0.75, 0.85, 0.95)
+    assert parsed.sweep_baseline == pytest.approx(0.85)
+    assert parsed.sweep_robot_indices == (0, 1)
+    assert is_run_requested(parsed.run_status) is True
+    assert parsed.rules.auto_duration == pytest.approx(20.0)
+    assert parsed.rules.scoring_bonus_cycles == 26
+    assert parsed.rules.defense_slowdown_per_defender == pytest.approx(0.35)
+    assert len(parsed.red_profiles) == 3
+    assert len(parsed.blue_profiles) == 3
+
+    out = run_from_sheet_config(
+        parsed,
+        output_dir=tmp_path,
+        generate_chart=False,
+        upload_to_sheets=False,
+    )
+    assert out.optimization_mode == OptimizationMode.ELIMS_WIN
+    assert len(out.sweep_results) == 3
+    assert out.sweep_results[0].parameter_name == "score_accuracy"
+    assert out.csv_path.is_file()
+
+
 def test_csv_generation_and_kickoff_runner(tmp_path: Path) -> None:
     """Verify kickoff_analysis writes expected CSV headers and rows with clean Sheets fallback."""
     output = run_kickoff_analysis(
@@ -348,7 +408,7 @@ def test_csv_generation_and_kickoff_runner(tmp_path: Path) -> None:
         cycle_baseline=10.0,
         generate_chart=False,
         upload_to_sheets=True,
-        env={},  # Explicitly empty env to verify graceful fallback
+        env={},
     )
 
     assert output.csv_path.is_file()
@@ -392,19 +452,16 @@ def test_sheets_logger_graceful_fallback_and_row_builders() -> None:
         baseline_label="base",
     )
 
-    # Case 1: Completely unset environment
     res_no_id = log_run_to_sheets(sweep, macros, env={})
     assert res_no_id.uploaded is False
     assert res_no_id.skipped is True
     assert "SPREADSHEET_ID" in res_no_id.reason
 
-    # Case 2: SPREADSHEET_ID set, but credentials missing
     res_no_creds = log_run_to_sheets(sweep, macros, env={"SPREADSHEET_ID": "abc123"})
     assert res_no_creds.uploaded is False
     assert res_no_creds.skipped is True
     assert "GOOGLE_SERVICE_ACCOUNT_JSON" in res_no_creds.reason
 
-    # Case 3: Credentials path does not exist
     res_bad_path = log_run_to_sheets(
         sweep,
         macros,
@@ -417,8 +474,13 @@ def test_sheets_logger_graceful_fallback_and_row_builders() -> None:
     assert res_bad_path.skipped is True
     assert "not found" in res_bad_path.reason
 
-    # Verify sheet row builders produce expected headers and Lever_Tracker excludes baselines.
-    run_rows = build_run_sheet_rows("2026-01-10 12:00:00", "run_20260110_120000", sweep, macros)
+    run_rows = build_run_sheet_rows(
+        "2026-01-10 12:00:00",
+        "run_20260110_120000",
+        sweep,
+        macros,
+        optimization_mode=OptimizationMode.QUALS_RP,
+    )
     assert RUN_TABLE_HEADERS in run_rows
 
     lever_rows = build_lever_tracker_rows(
@@ -428,11 +490,91 @@ def test_sheets_logger_graceful_fallback_and_row_builders() -> None:
         macros,
         sweep_baseline_value=10.0,
         macro_baseline_label="base",
+        optimization_mode=OptimizationMode.QUALS_RP,
     )
     assert len(lever_rows) == 2
-    assert classify_verdict(sweep[1]) in {
+    assert len(lever_rows[0]) == len(LEVER_TRACKER_HEADERS)
+    assert classify_verdict(sweep[1], OptimizationMode.QUALS_RP) in {
         "HIGH PRIORITY",
         "MODERATE LEVER",
         "NEUTRAL / MONITOR",
         "AVOID / REGRESSION",
     }
+
+
+def test_keyless_webapp_backend_roundtrip_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify keyless Apps Script Web App backend loads Sim_Config and logs runs without GCP keys."""
+    import engine.sheets_logger as sl
+
+    captured_payloads: list[dict] = []
+
+    def fake_post(url: str, payload: dict, *, timeout: float = 45.0) -> dict:
+        captured_payloads.append({"url": url, "payload": dict(payload)})
+        if payload["action"] == "get_config":
+            cfg = SheetRunConfig(optimization_mode=OptimizationMode.QUALS_RP, n_matches=30)
+            return {"ok": True, "created": False, "rows": build_default_sim_config_rows(cfg)}
+        if payload["action"] == "log_run":
+            return {
+                "ok": True,
+                "worksheet_name": payload["run_tab"],
+                "lever_rows_written": len(payload["lever_rows"]),
+                "sim_config_updated": True,
+            }
+        return {"ok": False, "error": "unexpected action"}
+
+    monkeypatch.setattr(sl, "_post_webapp_json", fake_post)
+
+    # Missing secret skips gracefully
+    res_missing_secret = sl.log_run_to_sheets(
+        [],
+        [],
+        env={"SHEETS_WEBAPP_URL": "https://script.google.com/macros/s/test/exec"},
+    )
+    assert res_missing_secret.uploaded is False
+    assert res_missing_secret.skipped is True
+    assert "SHEETS_WEBHOOK_SECRET" in res_missing_secret.reason
+
+    # Valid Web App URL + secret auto-selects webapp backend with zero GCP credentials
+    env = {
+        "SHEETS_WEBAPP_URL": "https://script.google.com/macros/s/test/exec",
+        "SHEETS_WEBHOOK_SECRET": "super-secret-passphrase",
+    }
+    cfg, msg = sl.load_config_from_sheets(env=env)
+    assert cfg is not None
+    assert cfg.optimization_mode == OptimizationMode.QUALS_RP
+    assert cfg.n_matches == 30
+    assert "Web App" in msg
+
+    red, blue = _sample_alliances()
+    sweep = sweep_parameter(
+        red, blue, parameter_name="cycle_time", values=[10.0, 7.0], n_matches=10, baseline_value=10.0
+    )
+    macros = evaluate_macro_rollouts(
+        red,
+        blue,
+        macro_scenarios={
+            "base": (MacroAction.CYCLE_SCORE, MacroAction.CYCLE_SCORE, MacroAction.CYCLE_SCORE),
+            "def1": (MacroAction.CYCLE_SCORE, MacroAction.CYCLE_SCORE, MacroAction.PLAY_DEFENSE),
+        },
+        n_matches=10,
+        baseline_label="base",
+    )
+
+    log_res = sl.log_run_to_sheets(
+        sweep,
+        macros,
+        sweep_baseline_value=10.0,
+        macro_baseline_label="base",
+        optimization_mode=OptimizationMode.QUALS_RP,
+        env=env,
+    )
+    assert log_res.uploaded is True
+    assert log_res.skipped is False
+    assert log_res.lever_tracker_updated is True
+    assert log_res.sim_config_updated is True
+    assert log_res.lever_rows_written == 2
+    assert len(captured_payloads) == 2
+    assert captured_payloads[0]["payload"]["action"] == "get_config"
+    assert captured_payloads[1]["payload"]["action"] == "log_run"
+    assert captured_payloads[1]["payload"]["secret"] == "super-secret-passphrase"
+

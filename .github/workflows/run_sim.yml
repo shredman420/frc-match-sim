@@ -1,0 +1,72 @@
+name: Run FRC Match Sim
+
+on:
+  workflow_dispatch:
+    inputs:
+      optimization_mode:
+        description: "Optional ranking lens override (leave blank to use Sim_Config)"
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - balanced
+          - quals_rp
+          - elims_win
+      n_matches:
+        description: "Optional Monte Carlo match count override (leave blank to use Sim_Config)"
+        required: false
+        default: ""
+        type: string
+      triggered_by:
+        description: "Source of trigger (e.g. Google Sheet Apps Script or GitHub UI)"
+        required: false
+        default: "github_ui"
+        type: string
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install simulation dependencies (charts)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[charts]"
+
+      - name: Run Sheet-driven FRC 3v3 simulation
+        env:
+          # Recommended keyless bridge (no Google Cloud Service Account key needed):
+          SHEETS_WEBAPP_URL: ${{ secrets.SHEETS_WEBAPP_URL }}
+          SHEETS_WEBHOOK_SECRET: ${{ secrets.SHEETS_WEBHOOK_SECRET }}
+          # Optional fallback if using a Service Account JSON key instead:
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          ARGS="--from-sheet"
+          if [ -n "${{ inputs.optimization_mode }}" ]; then
+            ARGS="$ARGS --mode ${{ inputs.optimization_mode }}"
+          fi
+          if [ -n "${{ inputs.n_matches }}" ]; then
+            ARGS="$ARGS --matches ${{ inputs.n_matches }}"
+          fi
+          echo "Triggered by: ${{ inputs.triggered_by }}"
+          echo "Running: python -m experiments.kickoff_analysis $ARGS"
+          python -m experiments.kickoff_analysis $ARGS
+
+      - name: Upload CSV & PNG artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frc-sim-outputs-${{ github.run_number }}
+          path: |
+            outputs/kickoff_results.csv
+            outputs/kickoff_summary.png
+          retention-days: 30

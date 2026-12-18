@@ -4,11 +4,49 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from enum import Enum
 from typing import Any
 
 from engine.models import Alliance, MacroAction, MatchState, RobotProfile, RobotRuntime
 from engine.rules import DEFAULT_RULES, GameRules
 from engine.simulator import PolicyFn, default_policy, simulate_match
+
+
+class OptimizationMode(str, Enum):
+    """Strategic ranking lens for lever impact and verdicts.
+
+    - ``balanced``: Blended early-season weighting (win rate, points, bonus RP).
+    - ``quals_rp``: Optimizes Qualification Ranking Points (2 RP/win + 1 RP/scoring
+      bonus + 1 RP/endgame bonus). Penalizes strategies that win matches by
+      sacrificing bonus RPs.
+    - ``elims_win``: Optimizes Elimination/Playoff match wins and score margin
+      (bonus RPs are ignored since they do not apply in playoffs).
+    """
+
+    BALANCED = "balanced"
+    QUALS_RP = "quals_rp"
+    ELIMS_WIN = "elims_win"
+
+    @classmethod
+    def from_str(cls, value: str) -> OptimizationMode:
+        """Parse a case-insensitive optimization mode string."""
+        normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
+        aliases = {
+            "balanced": cls.BALANCED,
+            "default": cls.BALANCED,
+            "quals": cls.QUALS_RP,
+            "quals_rp": cls.QUALS_RP,
+            "qual_rp": cls.QUALS_RP,
+            "rp": cls.QUALS_RP,
+            "elims": cls.ELIMS_WIN,
+            "elims_win": cls.ELIMS_WIN,
+            "playoffs": cls.ELIMS_WIN,
+            "win": cls.ELIMS_WIN,
+        }
+        if normalized not in aliases:
+            valid = ", ".join(m.value for m in cls)
+            raise ValueError(f"Unknown optimization mode {value!r}; expected one of: {valid}")
+        return aliases[normalized]
 
 
 @dataclass(frozen=True)
@@ -34,6 +72,7 @@ class RolloutSummary:
     score_delta: float = 0.0
     bonus_rate_delta: float = 0.0
     score_diff_delta: float = 0.0
+    endgame_bonus_rate_delta: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize summary fields into a flat dictionary for CSV/Sheets export."""
@@ -60,6 +99,93 @@ def bonus_rate_delta(candidate: RolloutSummary, baseline: RolloutSummary) -> flo
     return candidate.red_bonus_rate - baseline.red_bonus_rate
 
 
+def expected_rp_delta(summary: RolloutSummary) -> float:
+    """Estimate expected Qualification Ranking Point delta per match.
+
+    Standard FRC qualification RP model:
+    - +2.0 RP for a match win
+    - +1.0 RP for the scoring bonus threshold
+    - +1.0 RP for the endgame bonus threshold
+    """
+    return (
+        (2.0 * summary.win_rate_delta)
+        + summary.bonus_rate_delta
+        + summary.endgame_bonus_rate_delta
+    )
+
+
+def compute_impact_score(
+    summary: RolloutSummary,
+    mode: OptimizationMode | str = OptimizationMode.BALANCED,
+) -> float:
+    """Compute a lever impact score under the requested strategic lens.
+
+    - ``balanced``: ``100 * dWin + 1.0 * dPts + 40 * dBon``
+    - ``quals_rp``: ``50 * expected_rp_delta + 0.5 * dPts`` (heavily rewards
+      scoring/endgame RP preservation alongside wins)
+    - ``elims_win``: ``150 * dWin + 1.5 * dScoreDiff`` (pure win probability and
+      match margin; ignores qualification RP thresholds)
+    """
+    active_mode = OptimizationMode.from_str(mode) if isinstance(mode, str) else mode
+
+    if active_mode == OptimizationMode.QUALS_RP:
+        rp_gain = expected_rp_delta(summary)
+        return round((rp_gain * 50.0) + (summary.score_delta * 0.5), 3)
+
+    if active_mode == OptimizationMode.ELIMS_WIN:
+        return round((summary.win_rate_delta * 150.0) + (summary.score_diff_delta * 1.5), 3)
+
+    return round(
+        (summary.win_rate_delta * 100.0)
+        + summary.score_delta
+        + (summary.bonus_rate_delta * 40.0),
+        3,
+    )
+
+
+def classify_verdict(
+    summary: RolloutSummary,
+    mode: OptimizationMode | str = OptimizationMode.BALANCED,
+) -> str:
+    """Assign a human-readable priority verdict under ``mode``."""
+    active_mode = OptimizationMode.from_str(mode) if isinstance(mode, str) else mode
+
+    if active_mode == OptimizationMode.QUALS_RP:
+        rp_gain = expected_rp_delta(summary)
+        if rp_gain >= 0.30 or (summary.win_rate_delta >= 0.10 and summary.bonus_rate_delta >= 0.0):
+            return "HIGH PRIORITY"
+        if rp_gain >= 0.10:
+            return "MODERATE LEVER"
+        if rp_gain <= -0.20:
+            return "AVOID / REGRESSION"
+        return "NEUTRAL / MONITOR"
+
+    if active_mode == OptimizationMode.ELIMS_WIN:
+        if summary.win_rate_delta >= 0.10 or summary.score_diff_delta >= 12.0:
+            return "HIGH PRIORITY"
+        if summary.win_rate_delta >= 0.04 or summary.score_diff_delta >= 5.0:
+            return "MODERATE LEVER"
+        if summary.win_rate_delta <= -0.05 or summary.score_diff_delta <= -8.0:
+            return "AVOID / REGRESSION"
+        return "NEUTRAL / MONITOR"
+
+    if (
+        summary.win_rate_delta >= 0.08
+        or summary.score_delta >= 12.0
+        or summary.bonus_rate_delta >= 0.15
+    ):
+        return "HIGH PRIORITY"
+    if (
+        summary.win_rate_delta >= 0.03
+        or summary.score_delta >= 5.0
+        or summary.bonus_rate_delta >= 0.05
+    ):
+        return "MODERATE LEVER"
+    if summary.win_rate_delta <= -0.05 or summary.score_delta <= -8.0:
+        return "AVOID / REGRESSION"
+    return "NEUTRAL / MONITOR"
+
+
 def attach_deltas(
     results: Sequence[RolloutSummary],
     baseline: RolloutSummary,
@@ -74,6 +200,9 @@ def attach_deltas(
                 score_delta=score_delta(item, baseline),
                 bonus_rate_delta=bonus_rate_delta(item, baseline),
                 score_diff_delta=item.avg_score_diff - baseline.avg_score_diff,
+                endgame_bonus_rate_delta=(
+                    item.red_endgame_bonus_rate - baseline.red_endgame_bonus_rate
+                ),
             )
         )
     return enriched
