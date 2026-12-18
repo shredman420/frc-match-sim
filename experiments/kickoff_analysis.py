@@ -537,6 +537,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip Google Sheets logging even if environment variables are set.",
     )
+    parser.add_argument(
+        "--strict-sheets",
+        action="store_true",
+        help="Exit with non-zero code if Google Sheets upload fails or is skipped (useful in CI).",
+    )
     return parser.parse_args(argv)
 
 
@@ -604,6 +609,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"  - CSV backup:    {result.csv_path}")
     print(f"  - Summary chart: {result.chart_message}")
     print(f"  - Google Sheets: {result.sheets_result.reason}")
+    if args.strict_sheets and not result.sheets_result.uploaded:
+        print(f"ERROR: --strict-sheets enabled and Sheets upload did not succeed: {result.sheets_result.reason}")
+        return 1
     return 0
 
 

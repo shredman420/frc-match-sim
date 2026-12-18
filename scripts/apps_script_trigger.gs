@@ -31,8 +31,13 @@ const GITHUB_OWNER = "shredman420";
 const GITHUB_REPO = "frc-match-sim";
 const WORKFLOW_FILE = "run_sim.yml";
 const GITHUB_BRANCH = "main";
+const SPREADSHEET_ID = "1pXjrrqOK1i7Mg2RmktRDem4pwLL1N4kSm7AGXZu722U";
 const SIM_CONFIG_SHEET = "Sim_Config";
 const LEVER_TRACKER_SHEET = "Lever_Tracker";
+
+function getSpreadsheet_() {
+  return SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.openById(SPREADSHEET_ID);
+}
 
 // ---------------------------------------------------------------------------
 // Custom Google Sheets Menu
@@ -210,7 +215,7 @@ function doGet() {
   return jsonResponse_({
     ok: true,
     service: "frc-match-sim-sheets-bridge",
-    spreadsheet: SpreadsheetApp.getActiveSpreadsheet().getName(),
+    spreadsheet: getSpreadsheet_().getName(),
   });
 }
 
@@ -244,7 +249,7 @@ function doPost(e) {
 }
 
 function handleGetConfig_(req) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet_();
   let sheet = ss.getSheetByName(SIM_CONFIG_SHEET);
 
   if (!sheet) {
@@ -261,7 +266,7 @@ function handleGetConfig_(req) {
 }
 
 function handleLogRun_(req) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = getSpreadsheet_();
   const baseTab = String(req.run_tab || "run_sim");
   const runRows = Array.isArray(req.run_rows) ? req.run_rows : [];
   const leverHeaders = Array.isArray(req.lever_headers) ? req.lever_headers : [];
@@ -387,7 +392,7 @@ function jsonResponse_(obj) {
 // ---------------------------------------------------------------------------
 
 function getSimConfigValue_(key) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SIM_CONFIG_SHEET);
+  const sheet = getSpreadsheet_().getSheetByName(SIM_CONFIG_SHEET);
   if (!sheet) return null;
   const rows = sheet.getRange(1, 1, Math.min(sheet.getLastRow(), 40), 2).getValues();
   for (let i = 0; i < rows.length; i++) {
@@ -399,7 +404,7 @@ function getSimConfigValue_(key) {
 }
 
 function setSimConfigValue_(key, value) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SIM_CONFIG_SHEET);
+  const sheet = getSpreadsheet_().getSheetByName(SIM_CONFIG_SHEET);
   if (!sheet) return false;
   const rows = sheet.getRange(1, 1, Math.min(sheet.getLastRow(), 40), 2).getValues();
   for (let i = 0; i < rows.length; i++) {

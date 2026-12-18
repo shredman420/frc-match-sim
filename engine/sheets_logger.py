@@ -319,6 +319,14 @@ def _resolve_webapp_config(env: Mapping[str, str]) -> tuple[str | None, str | No
         return None, None, "SHEETS_WEBAPP_URL is not set."
     if not secret:
         return None, None, "SHEETS_WEBHOOK_SECRET is not set."
+    if not (url.startswith("https://script.google.com/macros/s/") and url.endswith("/exec")):
+        return (
+            None,
+            None,
+            "SHEETS_WEBAPP_URL does not look like a deployed Apps Script Web App URL "
+            "(expected 'https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec'; "
+            "do not use a Google Sheet URL, Apps Script editor '/edit' URL, or '/dev' test URL).",
+        )
     return url, secret, None
 
 
